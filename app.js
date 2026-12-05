@@ -10,7 +10,7 @@
   const db = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_KEY);
 
   /* ---------- helpers ---------- */
-  const PALETTE = ['#2F6FED', '#E8590C', '#2B9348', '#C2255C', '#7048E8', '#0C8599', '#E0A100', '#5C6B73'];
+  const PALETTE = ['#F4A6A6', '#F9C58D', '#F6E27F', '#B5E48C', '#8FD9C6', '#8EC5F5', '#B9A7F0', '#F2A9D8', '#C9B79C', '#B8C0CC'];
   const W0 = 6, W1 = 23; // availability window: 6 AM to 11 PM
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const pad = n => String(n).padStart(2, '0');
@@ -38,7 +38,7 @@
     loading: true, session: null, me: null, family: null, members: [], events: [], tasks: [],
     tab: 'calendar', month: som(new Date()), selected: sod(new Date()), availDate: sod(new Date()),
     hidden: new Set(), availOff: new Set(), showEventForm: false, acceptingTask: null,
-    mode: 'signin', notice: '', range: null, channel: null, startedFor: null
+    mode: 'signin', notice: '', join: null, pickingColor: false, range: null, channel: null, startedFor: null
   };
 
   /* ---------- data ---------- */
@@ -74,7 +74,7 @@
     try { await Promise.all([loadMembers(), loadTasks(), loadEvents()]); } catch (e) { return; }
     const a = document.activeElement;
     const typing = a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName);
-    if (!typing && !S.showEventForm && !S.acceptingTask) render();
+    if (!typing && !S.showEventForm && !S.acceptingTask && !S.pickingColor) render();
   }
   function subscribe() {
     if (S.channel) return;
@@ -111,8 +111,15 @@
     </main>`;
   }
 
-  const swatches = () => `<div class="swatches" role="radiogroup" aria-label="Your calendar color">${PALETTE.map((c, i) =>
-    `<label class="sw" style="--c:${c}"><input type="radio" name="color" value="${c}" ${i === 0 ? 'checked' : ''}><span></span></label>`).join('')}</div>`;
+  const swatches = (taken, current) => {
+    const tk = (taken || []).map(x => String(x).toLowerCase());
+    const free = PALETTE.filter(c => tk.indexOf(c.toLowerCase()) < 0);
+    const pick = current && free.indexOf(current) >= 0 ? current : free[0];
+    return `<div class="swatches" role="radiogroup" aria-label="Your calendar color">${PALETTE.map(c => {
+      const t = tk.indexOf(c.toLowerCase()) >= 0;
+      return `<label class="sw" style="--c:${c}" title="${t ? 'Already taken' : 'Pick this color'}"><input type="radio" name="color" value="${c}" ${c === pick ? 'checked' : ''} ${t ? 'disabled' : ''}><span></span></label>`;
+    }).join('')}</div>`;
+  };
 
   function renderOnboarding() {
     return `<h1 style="margin-top:24px">Welcome! Set up your family.</h1>
@@ -125,12 +132,15 @@
           <button class="btn primary">Create family</button>
         </form></section>
       <section class="card"><h2>Join with an invite code</h2>
-        <form class="form" data-form="join" style="background:none;border:0;padding:0">
-          <label>Invite code<input name="code" required maxlength="20" autocapitalize="none"></label>
+        ${!S.join ? `<form class="form" data-form="joincode" style="background:none;border:0;padding:0">
+          <label>Invite code<input name="code" required maxlength="20" autocapitalize="none" autocomplete="off"></label>
+          <button class="btn primary">Continue</button></form>`
+        : `<form class="form" data-form="join" style="background:none;border:0;padding:0">
+          <input type="hidden" name="code" value="${esc(S.join.code)}">
+          <p class="sub">Code accepted. Pick a color nobody else has.</p>
           <label>Your name<input name="name" required maxlength="40"></label>
-          <div><div class="sub" style="margin-bottom:6px">Your color</div>${swatches()}</div>
-          <button class="btn primary">Join family</button>
-        </form></section>
+          <div><div class="sub" style="margin-bottom:6px">Your color</div>${swatches(S.join.taken)}</div>
+          <div class="actions"><button class="btn primary">Join family</button><button type="button" class="btn" data-act="joinback">Back</button></div></form>`}</section>
     </div>
     <p style="text-align:center"><button class="link" data-act="signout">Sign out</button></p>`;
   }
@@ -143,10 +153,17 @@
       <div><h1>${esc(S.family.name)}</h1>
         <p class="sub">Invite code: <code>${esc(S.family.invite_code)}</code>. Share it so family can join.</p></div>
       <div class="who"><span class="dot" style="--c:${esc(S.me.color)}"></span>${esc(S.me.display_name)}
-        <button class="link" data-act="signout">Sign out</button></div>
+        <button class="link" data-act="pickcolor">Change color</button><button class="link" data-act="signout">Sign out</button></div>
     </header>
+    ${S.pickingColor ? colorPanel() : ''}
     <nav class="tabs" role="tablist">${tabs.map(t => `<button class="tab" role="tab" aria-selected="${S.tab === t[0]}" data-act="tab" data-id="${t[0]}">${t[1]}${t[0] === 'tasks' && pending ? `<span class="badge">${pending}</span>` : ''}</button>`).join('')}</nav>
     ${body}`;
+  }
+
+  function colorPanel() {
+    const taken = S.members.filter(m => m.user_id !== S.me.user_id).map(m => m.color);
+    return `<form class="form" data-form="color"><div class="sub">Pick your color. Faded ones belong to someone else.</div>${swatches(taken, S.me.color)}
+      <div class="actions"><button class="btn primary small">Save color</button><button type="button" class="btn small" data-act="cancelcolor">Cancel</button></div></form>`;
   }
 
   /* --- calendar --- */
@@ -307,7 +324,12 @@
   }
 
   /* ---------- actions ---------- */
-  async function guard(fn) { try { await fn(); } catch (e) { toast(e.message || 'Something went wrong'); } }
+  async function guard(fn) {
+    try { await fn(); } catch (e) {
+      const m = e.message || 'Something went wrong';
+      toast(/duplicate key|already taken/i.test(m) ? 'That color is already taken. Pick another.' : m);
+    }
+  }
   const reload = async () => { await Promise.all([loadMembers(), loadTasks(), loadEvents()]); render(); };
   async function setRange(d) { if (!S.range || d < S.range.s || d >= S.range.e) { S.month = som(d); await loadEvents(); } }
 
@@ -319,6 +341,9 @@
       switch (t.dataset.act) {
         case 'togglemode': S.mode = S.mode === 'signin' ? 'signup' : 'signin'; S.notice = ''; render(); break;
         case 'signout': await db.auth.signOut(); break;
+        case 'joinback': S.join = null; render(); break;
+        case 'pickcolor': S.pickingColor = true; render(); break;
+        case 'cancelcolor': S.pickingColor = false; render(); break;
         case 'tab': S.tab = id; render(); break;
         case 'pickday': S.selected = parseD(id); S.showEventForm = false; render(); break;
         case 'prevmonth': S.month = new Date(S.month.getFullYear(), S.month.getMonth() - 1, 1); await loadEvents(); render(); break;
@@ -366,9 +391,18 @@
       } else if (kind === 'create') {
         ok(await db.rpc('create_family', { p_family_name: v.family.trim(), p_display_name: v.name.trim(), p_color: v.color }));
         S.startedFor = null; await start();
+      } else if (kind === 'joincode') {
+        const taken = ok(await db.rpc('family_taken_colors', { p_invite_code: v.code }));
+        if (!taken) throw new Error('That invite code wasn’t found. Check it and try again.');
+        S.join = { code: v.code, taken }; render();
       } else if (kind === 'join') {
+        if (!v.color) throw new Error('Pick a color first.');
         ok(await db.rpc('join_family', { p_invite_code: v.code, p_display_name: v.name.trim(), p_color: v.color }));
-        S.startedFor = null; await start();
+        S.join = null; S.startedFor = null; await start();
+      } else if (kind === 'color') {
+        if (!v.color) throw new Error('Pick a color first.');
+        ok(await db.from('members').update({ color: v.color }).eq('user_id', S.me.user_id));
+        S.me.color = v.color; S.pickingColor = false; toast('Color updated'); await reload();
       } else if (kind === 'event') {
         const all = !!v.allday;
         const s = all ? new Date(v.sd + 'T00:00') : new Date(v.sd + 'T' + v.st);
