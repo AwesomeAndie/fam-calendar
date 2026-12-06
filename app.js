@@ -37,7 +37,7 @@
   const S = {
     loading: true, session: null, me: null, family: null, members: [], events: [], tasks: [],
     tab: 'calendar', month: som(new Date()), selected: sod(new Date()), availDate: sod(new Date()),
-    hidden: new Set(), availOff: new Set(), showEventForm: false, acceptingTask: null,
+    sel: new Set(), availView: 'day', canCreate: false, showEventForm: false, acceptingTask: null,
     mode: 'signin', notice: '', join: null, pickingColor: false, range: null, channel: null, startedFor: null
   };
 
@@ -62,6 +62,8 @@
         S.family = ok(await db.from('families').select('*').eq('id', me.family_id).single());
         await Promise.all([loadMembers(), loadTasks(), loadEvents()]);
         subscribe();
+      } else {
+        S.canCreate = !!ok(await db.rpc('can_create_family'));
       }
     } catch (err) { toast(err.message || 'Could not load your data'); }
     S.loading = false; render();
@@ -122,16 +124,14 @@
   };
 
   function renderOnboarding() {
-    return `<h1 style="margin-top:24px">Welcome! Set up your family.</h1>
-    <div class="onboard">
-      <section class="card"><h2>Start a new family</h2>
+    const create = S.canCreate ? `<section class="card"><h2>Start a new family</h2>
         <form class="form" data-form="create" style="background:none;border:0;padding:0">
           <label>Family name<input name="family" required maxlength="60" placeholder="The Santos family"></label>
           <label>Your name<input name="name" required maxlength="40"></label>
           <div><div class="sub" style="margin-bottom:6px">Your color</div>${swatches()}</div>
           <button class="btn primary">Create family</button>
-        </form></section>
-      <section class="card"><h2>Join with an invite code</h2>
+        </form></section>` : '';
+    const join = `<section class="card"><h2>Join with an invite code</h2>
         ${!S.join ? `<form class="form" data-form="joincode" style="background:none;border:0;padding:0">
           <label>Invite code<input name="code" required maxlength="20" autocapitalize="none" autocomplete="off"></label>
           <button class="btn primary">Continue</button></form>`
@@ -140,8 +140,10 @@
           <p class="sub">Code accepted. Pick a color nobody else has.</p>
           <label>Your name<input name="name" required maxlength="40"></label>
           <div><div class="sub" style="margin-bottom:6px">Your color</div>${swatches(S.join.taken)}</div>
-          <div class="actions"><button class="btn primary">Join family</button><button type="button" class="btn" data-act="joinback">Back</button></div></form>`}</section>
-    </div>
+          <div class="actions"><button class="btn primary">Join family</button><button type="button" class="btn" data-act="joinback">Back</button></div></form>`}</section>`;
+    return `<h1 style="margin-top:24px">${S.canCreate ? 'Welcome! Set up your family.' : 'Welcome! Join your family.'}</h1>
+    ${S.canCreate ? '' : '<p class="sub">Ask whoever set up the calendar for the invite code.</p>'}
+    <div class="${S.canCreate ? 'onboard' : 'onboard single'}">${create}${join}</div>
     <p style="text-align:center"><button class="link" data-act="signout">Sign out</button></p>`;
   }
 
@@ -167,15 +169,41 @@
   }
 
   /* --- calendar --- */
-  function dayEvents(day, includeHidden) {
+  function evsOn(day) {
     const a = sod(day), b = addDays(a, 1);
-    return S.events.filter(e => new Date(e.starts_at) < b && new Date(e.ends_at) > a && (includeHidden || !S.hidden.has(e.owner_id)))
+    return S.events.filter(e => new Date(e.starts_at) < b && new Date(e.ends_at) > a);
+  }
+  function dayEvents(day) {
+    return evsOn(day).filter(e => !S.sel.size || S.sel.has(e.owner_id))
       .sort((x, y) => (y.all_day - x.all_day) || (new Date(x.starts_at) - new Date(y.starts_at)));
+  }
+  function filterChips() {
+    const none = S.sel.size === 0;
+    return `<button class="pill${none ? ' on' : ''}" data-act="everyone" aria-pressed="${none}">Everyone</button>` +
+      S.members.map(m => { const on = S.sel.has(m.user_id);
+        return `<button class="pill${on ? ' on' : ''}" data-act="pickperson" data-id="${m.user_id}" aria-pressed="${none || on}"><span class="dot" style="--c:${esc(m.color)}"></span>${esc(m.display_name)}</button>`; }).join('');
+  }
+  function visLabel(x, task) {
+    if (x.visibility === 'everyone') return 'Everyone';
+    if (x.visibility === 'selected') {
+      const names = (x.shared_with || []).map(id => (member(id) || {}).display_name).filter(Boolean);
+      return names.length ? 'Shared with ' + names.join(', ') : 'Specific people';
+    }
+    return task ? 'Only the people involved' : 'Just me';
+  }
+  function visFields(task) {
+    const others = S.members.filter(m => m.user_id !== S.me.user_id);
+    return `<fieldset class="vis"><legend>Who can see this ${task ? 'task' : 'event'}?</legend>
+      <label class="check"><input type="radio" name="vis" value="everyone" checked> Everyone in the family</label>
+      <label class="check"><input type="radio" name="vis" value="selected"> Specific people</label>
+      <div class="pick-people">${others.length ? others.map(m => `<label class="check"><input type="checkbox" name="with" value="${m.user_id}"><span class="dot" style="--c:${esc(m.color)}"></span>${esc(m.display_name)}</label>`).join('') : '<span class="sub">No one else has joined yet.</span>'}</div>
+      <label class="check"><input type="radio" name="vis" value="private"> ${task ? 'Only me and the person it’s assigned to' : 'Just me'}</label>
+      <p class="sub">${task ? 'People who aren’t chosen won’t see this task at all.' : 'Everyone can still see that you’re busy, but only chosen people see the details.'}</p></fieldset>`;
   }
 
   function renderCalendar() {
     const first = som(S.month), gridStart = addDays(first, -first.getDay()), today = sod(new Date());
-    const filters = S.members.map(m => `<button class="pill" data-act="togglemember" data-id="${m.user_id}" aria-pressed="${!S.hidden.has(m.user_id)}"><span class="dot" style="--c:${esc(m.color)}"></span>${esc(m.display_name)}</button>`).join('');
+    const filters = filterChips();
     let cells = '';
     for (let i = 0; i < 42; i++) {
       const d = addDays(gridStart, i), evs = dayEvents(d);
@@ -202,11 +230,11 @@
     const d = dstr(S.selected);
     return `<form class="form" data-form="event">
       <label>Title<input name="title" required maxlength="120" placeholder="Dentist, soccer practice…"></label>
-      <label class="check"><input type="checkbox" name="allday" data-change="allday"> All day</label>
+      <label class="check"><input type="checkbox" name="allday"> All day</label>
       <div class="grid2"><label>Starts<input type="date" name="sd" value="${d}" required></label><label class="timef">From<input type="time" name="st" value="09:00"></label></div>
       <div class="grid2"><label>Ends<input type="date" name="ed" value="${d}" required></label><label class="timef">To<input type="time" name="et" value="10:00"></label></div>
       <label>Location (optional)<input name="loc" maxlength="120"></label>
-      <label class="check"><input type="checkbox" name="priv"> Private: others only see “Busy”</label>
+      ${visFields(false)}
       <div class="actions"><button class="btn primary">Save event</button><button type="button" class="btn" data-act="cancelevent">Cancel</button></div>
     </form>`;
   }
@@ -220,7 +248,7 @@
     return `<div class="ev${e.is_masked ? ' masked' : ''}" style="--c:${esc(o.color)}">
       <div class="when">${esc(when)}</div>
       <div class="what"><strong>${esc(e.title)}</strong>${e.location ? `<span class="loc">${esc(e.location)}</span>` : ''}
-        <span class="who-line">${esc(mine ? 'You' : o.display_name)}${e.is_private && mine ? ' (private)' : ''}</span></div>
+        <span class="who-line">${esc(mine ? 'You' : o.display_name)}${mine ? ` (${esc(visLabel(e, false))})` : ''}</span></div>
       ${mine ? `<button class="link danger" data-act="delevent" data-id="${e.id}">Delete</button>` : '<span></span>'}</div>`;
   }
 
@@ -232,39 +260,84 @@
     if (W1 * 60 - cur >= 30) out.push([cur, W1 * 60]);
     return out;
   }
-
-  function renderAvail() {
-    const day = S.availDate, base = sod(day);
-    const incl = S.members.filter(m => !S.availOff.has(m.user_id));
-    const evs = dayEvents(day, true);
-    const mins = d => (d - base) / 60000;
-    const busyAll = [];
-    const rows = incl.map(m => {
-      const blocks = evs.filter(e => !e.all_day && e.owner_id === m.user_id)
-        .map(e => [Math.max(mins(new Date(e.starts_at)), W0 * 60), Math.min(mins(new Date(e.ends_at)), W1 * 60), e])
-        .filter(x => x[1] > x[0]);
-      blocks.forEach(x => busyAll.push([x[0], x[1]]));
-      return `<div class="row"><div class="name"><span class="dot" style="--c:${esc(m.color)}"></span>${esc(m.display_name)}</div>
-        <div class="track">${blocks.map(x => `<span class="blk" style="${pos(x[0], x[1])};--c:${esc(m.color)}" title="${esc(x[2].title)}">${esc(x[2].title)}</span>`).join('')}</div></div>`;
-    }).join('');
-    const free = freeWindows(busyAll);
-    const ticks = [6, 9, 12, 15, 18, 21].map(h => `<span style="left:${(h - W0) / (W1 - W0) * 100}%">${minfmt(h * 60)}</span>`).join('');
-    const allDay = evs.filter(e => e.all_day && !S.availOff.has(e.owner_id)).map(e => {
+  function busyFor(day, uid) {
+    const base = sod(day), mins = d => (d - base) / 60000;
+    return evsOn(day).filter(e => !e.all_day && e.owner_id === uid)
+      .map(e => [Math.max(mins(new Date(e.starts_at)), W0 * 60), Math.min(mins(new Date(e.ends_at)), W1 * 60), e]).filter(x => x[1] > x[0]);
+  }
+  function freeFor(day, members) {
+    const all = [];
+    members.forEach(m => busyFor(day, m.user_id).forEach(x => all.push([x[0], x[1]])));
+    return freeWindows(all);
+  }
+  const freeText = f => f.length ? f.map(w => `${minfmt(w[0])} to ${minfmt(w[1])}`).join(', ') : 'No shared free time';
+  const hoursText = m => (Math.round(m / 30) / 2) + 'h';
+  const ticksHtml = () => `<div class="axis" aria-hidden="true">${[6, 9, 12, 15, 18, 21].map(h => `<span style="left:${(h - W0) / (W1 - W0) * 100}%">${minfmt(h * 60)}</span>`).join('')}</div>`;
+  function allDayHtml(day, members) {
+    const ids = new Set(members.map(m => m.user_id));
+    const h = evsOn(day).filter(e => e.all_day && ids.has(e.owner_id)).map(e => {
       const o = member(e.owner_id) || {};
       return `<span class="chip" style="--c:${esc(o.color || '#888')}"><span class="t">${esc(o.display_name || '')}: ${esc(e.title)}</span></span>`;
     }).join('');
-    const who = S.members.map(m => `<button class="pill" data-act="toggleavail" data-id="${m.user_id}" aria-pressed="${!S.availOff.has(m.user_id)}"><span class="dot" style="--c:${esc(m.color)}"></span>${esc(m.display_name)}</button>`).join('');
-    return `<div class="chips" aria-label="Who needs to be free">${who}</div>
+    return h ? `<div class="allday-line">${h}</div>` : '';
+  }
+  function trackRow(day, m, compact) {
+    return `<div class="row${compact ? ' compact' : ''}"><div class="name"><span class="dot" style="--c:${esc(m.color)}"></span>${esc(m.display_name)}</div>
+      <div class="track">${busyFor(day, m.user_id).map(x => `<span class="blk" style="${pos(x[0], x[1])};--c:${esc(m.color)}" title="${esc(x[2].title)}">${esc(x[2].title)}</span>`).join('')}</div></div>`;
+  }
+  function togetherRow(free, compact) {
+    return `<div class="row together${compact ? ' compact' : ''}"><div class="name">Free together</div>
+      <div class="track">${free.map(f => `<span class="blk" style="${pos(f[0], f[1])}">${!compact && f[1] - f[0] >= 90 ? 'Free' : ''}</span>`).join('')}</div></div>`;
+  }
+
+  function availDay(day, incl) {
+    const free = freeFor(day, incl);
+    return `${allDayHtml(day, incl)}${ticksHtml()}${incl.map(m => trackRow(day, m, false)).join('')}${togetherRow(free, false)}
+      <p class="together-list">${free.length ? 'Free together: ' + esc(freeText(free)) : `No shared free time of 30 minutes or more between ${minfmt(W0 * 60)} and ${minfmt(W1 * 60)}.`}</p>`;
+  }
+  function availWeek(day, incl) {
+    const ws = addDays(sod(day), -day.getDay()), today = sod(new Date());
+    let h = ticksHtml();
+    for (let i = 0; i < 7; i++) {
+      const d = addDays(ws, i), free = freeFor(d, incl);
+      h += `<div class="wday${sameDay(d, today) ? ' today' : ''}"><div class="wday-head">
+        <button class="link" data-act="availday" data-id="${dstr(d)}"><strong>${esc(dfmt(d, { weekday: 'short', month: 'short', day: 'numeric' }))}</strong></button>
+        <span class="meta">${esc(free.length ? 'Free together: ' + freeText(free) : 'No shared free time')}</span></div>
+        ${allDayHtml(d, incl)}${incl.map(m => trackRow(d, m, true)).join('')}${togetherRow(free, true)}</div>`;
+    }
+    return h;
+  }
+  function availMonth(day, incl) {
+    const first = som(day), gs = addDays(first, -first.getDay()), today = sod(new Date());
+    let cells = '';
+    for (let i = 0; i < 42; i++) {
+      const d = addDays(gs, i), free = freeFor(d, incl);
+      const best = free.reduce((mx, f) => Math.max(mx, f[1] - f[0]), 0);
+      const cls = best >= 240 ? 'hi' : best >= 90 ? 'mid' : 'lo';
+      cells += `<button class="mcell ${cls}${d.getMonth() !== first.getMonth() ? ' other' : ''}${sameDay(d, today) ? ' today' : ''}" data-act="availday" data-id="${dstr(d)}" aria-label="${esc(dfmt(d))}: ${best ? hoursText(best) + ' free together' : 'no shared free time'}">
+        <span class="num">${d.getDate()}</span><small>${best ? hoursText(best) + ' free' : 'Booked'}</small></button>`;
+    }
+    return `<p class="sub" style="margin:0 0 10px">Each day shows the longest stretch when everyone selected is free between ${minfmt(W0 * 60)} and ${minfmt(W1 * 60)}. Select a day for details.</p>
+      <div class="dow">${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(x => `<div>${x}</div>`).join('')}</div><div class="mgrid">${cells}</div>`;
+  }
+
+  function renderAvail() {
+    const day = S.availDate, v = S.availView;
+    const incl = S.sel.size ? S.members.filter(m => S.sel.has(m.user_id)) : S.members;
+    const ws = addDays(sod(day), -day.getDay());
+    const title = v === 'day' ? dfmt(day) : v === 'week'
+      ? `${dfmt(ws, { month: 'short', day: 'numeric' })} to ${dfmt(addDays(ws, 6), { month: 'short', day: 'numeric' })}`
+      : dfmt(day, { month: 'long', year: 'numeric' });
+    const label = { day: 'day', week: 'week', month: 'month' }[v];
+    const seg = ['day', 'week', 'month'].map(x => `<button class="${v === x ? 'on' : ''}" data-act="availview" data-id="${x}" aria-pressed="${v === x}">${x[0].toUpperCase() + x.slice(1)}</button>`).join('');
+    const body = !incl.length ? '<p class="empty">No family members yet.</p>' : v === 'day' ? availDay(day, incl) : v === 'week' ? availWeek(day, incl) : availMonth(day, incl);
+    return `<div class="chips" aria-label="Whose availability to show">${filterChips()}</div>
     <section class="avail">
-      <div class="nav"><h2>${esc(dfmt(day))}</h2>
-        <button class="btn small" data-act="availprev" aria-label="Previous day">Back</button>
+      <div class="nav"><h2>${esc(title)}</h2><div class="seg" role="group" aria-label="View">${seg}</div>
+        <button class="btn small" data-act="availprev" aria-label="Previous ${label}">Back</button>
         <button class="btn small" data-act="availtoday">Today</button>
-        <button class="btn small" data-act="availnext" aria-label="Next day">Next</button></div>
-      ${allDay ? `<div class="allday-line">${allDay}</div>` : ''}
-      <div class="axis" aria-hidden="true">${ticks}</div>
-      ${rows || '<p class="empty">Select at least one person above.</p>'}
-      ${incl.length ? `<div class="row together"><div class="name">Free together</div><div class="track">${free.map(f => `<span class="blk" style="${pos(f[0], f[1])}">${f[1] - f[0] >= 90 ? 'Free' : ''}</span>`).join('')}</div></div>
-      <p class="together-list">${free.length ? 'Free together: ' + free.map(f => `${minfmt(f[0])} to ${minfmt(f[1])}`).join(', ') : `No shared free time of 30 minutes or more between ${minfmt(W0 * 60)} and ${minfmt(W1 * 60)}.`}</p>` : ''}
+        <button class="btn small" data-act="availnext" aria-label="Next ${label}">Next</button></div>
+      ${body}
     </section>`;
   }
 
@@ -289,6 +362,7 @@
     return `<div class="task"><strong>${esc(t.title)}</strong>
       ${t.description ? `<span>${esc(t.description)}</span>` : ''}
       <span class="meta">${who}${due} <span class="status ${t.status}">${STATUS[t.status]}</span></span>
+      <span class="meta">Visible to: ${esc(visLabel(t, true))}</span>
       <div class="actions">${actions}</div>${calForm}</div>`;
   }
 
@@ -306,6 +380,7 @@
     const open = mine.filter(t => t.status === 'pending' || t.status === 'accepted');
     const closed = mine.filter(t => t.status === 'done' || t.status === 'declined');
     const given = S.tasks.filter(t => t.created_by === me && t.assigned_to !== me);
+    const others = S.tasks.filter(t => t.created_by !== me && t.assigned_to !== me);
     const opts = S.members.map(m => `<option value="${m.user_id}">${esc(m.display_name)}${m.user_id === me ? ' (me)' : ''}</option>`).join('');
     return `<div class="tasks">
       <section class="day"><h2>Assign a task</h2>
@@ -314,11 +389,13 @@
           <label>Assign to<select name="to">${opts}</select></label>
           <label>Due date (optional)<input type="date" name="due"></label>
           <label>Notes (optional)<input name="notes" maxlength="300"></label>
+          ${visFields(true)}
           <button class="btn primary">Assign task</button>
         </form></section>
       <div>
         <section class="group"><h2>For me</h2>${open.length ? open.map(t => taskCard(t, true)).join('') : '<p class="empty">No open tasks. Enjoy the quiet.</p>'}</section>
         <section class="group"><h2>I assigned</h2>${given.length ? given.map(t => taskCard(t, false)).join('') : '<p class="empty">Tasks you give to others show up here with their status.</p>'}</section>
+        ${others.length ? `<section class="group"><h2>Shared with me</h2>${others.map(t => taskCard(t, null)).join('')}</section>` : ''}
         ${closed.length ? `<section class="group"><h3>Finished or declined</h3>${closed.map(t => taskCard(t, true)).join('')}</section>` : ''}
       </div></div>`;
   }
@@ -331,7 +408,11 @@
     }
   }
   const reload = async () => { await Promise.all([loadMembers(), loadTasks(), loadEvents()]); render(); };
-  async function setRange(d) { if (!S.range || d < S.range.s || d >= S.range.e) { S.month = som(d); await loadEvents(); } }
+  async function ensureAvail() { if (dstr(som(S.availDate)) !== dstr(S.month)) { S.month = som(S.availDate); await loadEvents(); } }
+  function stepAvail(n) {
+    const d = S.availDate;
+    S.availDate = S.availView === 'day' ? addDays(d, n) : S.availView === 'week' ? addDays(d, 7 * n) : new Date(d.getFullYear(), d.getMonth() + n, 1);
+  }
 
   root.addEventListener('click', e => {
     const t = e.target.closest('[data-act]');
@@ -349,16 +430,20 @@
         case 'prevmonth': S.month = new Date(S.month.getFullYear(), S.month.getMonth() - 1, 1); await loadEvents(); render(); break;
         case 'nextmonth': S.month = new Date(S.month.getFullYear(), S.month.getMonth() + 1, 1); await loadEvents(); render(); break;
         case 'today': S.month = som(new Date()); S.selected = sod(new Date()); await loadEvents(); render(); break;
-        case 'togglemember': S.hidden.has(id) ? S.hidden.delete(id) : S.hidden.add(id); render(); break;
+        case 'pickperson':
+          if (!S.sel.size) S.sel = new Set([id]); else if (S.sel.has(id)) S.sel.delete(id); else S.sel.add(id);
+          render(); break;
+        case 'everyone': S.sel = new Set(); render(); break;
         case 'newevent': S.showEventForm = true; render(); break;
         case 'cancelevent': S.showEventForm = false; render(); break;
         case 'delevent':
           if (!confirm('Delete this event?')) return;
           ok(await db.from('events').delete().eq('id', id)); toast('Event deleted'); await reload(); break;
-        case 'toggleavail': S.availOff.has(id) ? S.availOff.delete(id) : S.availOff.add(id); render(); break;
-        case 'availprev': S.availDate = addDays(S.availDate, -1); await setRange(S.availDate); render(); break;
-        case 'availnext': S.availDate = addDays(S.availDate, 1); await setRange(S.availDate); render(); break;
-        case 'availtoday': S.availDate = sod(new Date()); await setRange(S.availDate); render(); break;
+        case 'availprev': stepAvail(-1); await ensureAvail(); render(); break;
+        case 'availnext': stepAvail(1); await ensureAvail(); render(); break;
+        case 'availtoday': S.availDate = sod(new Date()); await ensureAvail(); render(); break;
+        case 'availview': S.availView = id; if (id === 'month') S.availDate = som(S.availDate); await ensureAvail(); render(); break;
+        case 'availday': S.availDate = parseD(id); S.availView = 'day'; await ensureAvail(); render(); break;
         case 'accept': ok(await db.rpc('accept_task', { p_task_id: id, p_add_to_calendar: false })); toast('Task accepted'); await reload(); break;
         case 'acceptcal': S.acceptingTask = id; render(); break;
         case 'canceltaskcal': S.acceptingTask = null; render(); break;
@@ -373,11 +458,12 @@
 
   root.addEventListener('change', e => {
     if (e.target.name === 'allday') e.target.closest('form').classList.toggle('allday', e.target.checked);
+    if (e.target.name === 'vis') e.target.closest('form').classList.toggle('vis-selected', e.target.value === 'selected');
   });
 
   root.addEventListener('submit', e => {
     e.preventDefault();
-    const f = e.target, v = Object.fromEntries(new FormData(f)), kind = f.dataset.form;
+    const f = e.target, fd = new FormData(f), v = Object.fromEntries(fd), kind = f.dataset.form;
     guard(async () => {
       if (kind === 'login') {
         if (S.mode === 'signup') {
@@ -408,15 +494,20 @@
         const s = all ? new Date(v.sd + 'T00:00') : new Date(v.sd + 'T' + v.st);
         const en = all ? new Date(v.ed + 'T23:59') : new Date(v.ed + 'T' + v.et);
         if (!(en >= s)) throw new Error('The end needs to be after the start.');
+        const vis = v.vis || 'everyone', withIds = fd.getAll('with');
+        if (vis === 'selected' && !withIds.length) throw new Error('Pick at least one person, or choose Just me.');
         ok(await db.from('events').insert({
           family_id: S.me.family_id, owner_id: S.me.user_id, title: v.title.trim(), location: v.loc || null,
-          starts_at: s.toISOString(), ends_at: en.toISOString(), all_day: all, is_private: !!v.priv
+          starts_at: s.toISOString(), ends_at: en.toISOString(), all_day: all, visibility: vis, shared_with: vis === 'selected' ? withIds : []
         }));
         S.showEventForm = false; toast('Event added'); await reload();
       } else if (kind === 'task') {
+        const tv = v.vis || 'everyone', tw = fd.getAll('with');
+        if (tv === 'selected' && !tw.length) throw new Error('Pick at least one person, or choose the private option.');
         ok(await db.from('tasks').insert({
           family_id: S.me.family_id, created_by: S.me.user_id, assigned_to: v.to, title: v.title.trim(),
-          description: v.notes || null, due_at: v.due ? new Date(v.due + 'T23:59').toISOString() : null
+          description: v.notes || null, due_at: v.due ? new Date(v.due + 'T23:59').toISOString() : null,
+          visibility: tv, shared_with: tv === 'selected' ? tw : []
         }));
         toast('Task assigned'); await reload();
       } else if (kind === 'taskcal') {
